@@ -14,5 +14,9 @@
 #define MSG_CHAT        1
 #define MSG_JOIN        2
 #define MSG_LEAVE       3
+#define MSG_USERLIST    4
+
+// Message prefixes for parsing
+#define USERLIST_PREFIX "!USERLIST:"
 
 #endif // PROTOCOL_H

@@ -1,0 +1,24 @@
+# Compiled binaries
+*.exe
+*.obj
+*.o
+*.dll
+*.lib
+*.exp
+*.pdb
+
+# Build output directory
+bin/
+
+# Visual Studio files
+*.suo
+*.user
+*.vs/
+Debug/
+Release/
+x64/
+x86/
+
+# Backup files
+*.bak
+*~

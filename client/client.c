@@ -21,7 +21,7 @@
 #include "../common/protocol.h"
 
 // Window dimensions
-#define WINDOW_WIDTH    600
+#define WINDOW_WIDTH    750
 #define WINDOW_HEIGHT   500
 
 // Control IDs
@@ -31,6 +31,7 @@
 #define ID_CONNECT_BTN  104
 #define ID_IP_INPUT     105
 #define ID_USER_INPUT   106
+#define ID_USER_LIST    107
 
 // Custom window messages
 #define WM_SOCKET       (WM_USER + 1)
@@ -44,6 +45,8 @@ HWND hConnectButton;
 HWND hIpInput;
 HWND hUserInput;
 HWND hStatusLabel;
+HWND hUserList;
+HWND hUserListLabel;
 
 SOCKET client_socket = INVALID_SOCKET;
 char username[USERNAME_LEN] = "User";
@@ -62,6 +65,9 @@ BOOL ConnectToServer(const char* ip, int port);
 void Disconnect(void);
 void UpdateConnectionStatus(BOOL isConnected);
 void HandleSocketMessage(WPARAM wParam, LPARAM lParam);
+void GetTimestamp(char* buffer, size_t size);
+void UpdateUserList(const char* userlist);
+void ClearUserList(void);
 
 // Entry point
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
@@ -191,15 +197,23 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         case WM_SIZE: {
             int width = LOWORD(lParam);
             int height = HIWORD(lParam);
+            int userListWidth = 130;
+            int chatWidth = width - userListWidth - 35;
             
-            // Resize chat display
-            MoveWindow(hChatDisplay, 10, 50, width - 25, height - 110, TRUE);
+            // Resize chat display (leave room for user list)
+            MoveWindow(hChatDisplay, 10, 50, chatWidth, height - 110, TRUE);
+            
+            // User list label
+            MoveWindow(hUserListLabel, chatWidth + 20, 50, userListWidth, 20, TRUE);
+            
+            // User list panel
+            MoveWindow(hUserList, chatWidth + 20, 72, userListWidth, height - 132, TRUE);
             
             // Reposition message input
-            MoveWindow(hInputField, 10, height - 55, width - 120, 24, TRUE);
+            MoveWindow(hInputField, 10, height - 55, chatWidth - 90, 24, TRUE);
             
             // Reposition send button
-            MoveWindow(hSendButton, width - 100, height - 56, 85, 26, TRUE);
+            MoveWindow(hSendButton, chatWidth - 75, height - 56, 85, 26, TRUE);
             
             // Reposition status label
             MoveWindow(hStatusLabel, 10, height - 25, 200, 20, TRUE);
@@ -215,8 +229,8 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
         
         case WM_GETMINMAXINFO: {
             MINMAXINFO* mmi = (MINMAXINFO*)lParam;
-            mmi->ptMinTrackSize.x = 450;  // Minimum width
-            mmi->ptMinTrackSize.y = 300;  // Minimum height
+            mmi->ptMinTrackSize.x = 600;  // Minimum width
+            mmi->ptMinTrackSize.y = 350;  // Minimum height
             return 0;
         }
             
@@ -282,13 +296,25 @@ void CreateControls(HWND hwnd) {
     // Separator line (using a static control)
     CreateWindow("STATIC", "",
         WS_CHILD | WS_VISIBLE | SS_ETCHEDHORZ,
-        10, 42, 465, 2, hwnd, NULL, NULL, NULL);
+        10, 42, 600, 2, hwnd, NULL, NULL, NULL);
     
     // Chat display (multiline, read-only)
     hChatDisplay = CreateWindowEx(WS_EX_CLIENTEDGE, "EDIT", "",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL,
         10, 50, 465, 250, hwnd, (HMENU)ID_CHAT_DISPLAY, NULL, NULL);
     SendMessage(hChatDisplay, WM_SETFONT, (WPARAM)hFont, TRUE);
+    
+    // User list label
+    hUserListLabel = CreateWindow("STATIC", "Online Users:",
+        WS_CHILD | WS_VISIBLE,
+        485, 50, 120, 20, hwnd, NULL, NULL, NULL);
+    SendMessage(hUserListLabel, WM_SETFONT, (WPARAM)hFont, TRUE);
+    
+    // User list (listbox)
+    hUserList = CreateWindowEx(WS_EX_CLIENTEDGE, "LISTBOX", "",
+        WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOSEL,
+        485, 72, 120, 228, hwnd, (HMENU)ID_USER_LIST, NULL, NULL);
+    SendMessage(hUserList, WM_SETFONT, (WPARAM)hFont, TRUE);
     
     // Message input
     hInputField = CreateWindowEx(WS_EX_CLIENTEDGE, "EDIT", "",
@@ -344,9 +370,11 @@ void SendMessage_Chat(void) {
         return;
     }
     
-    // Display own message locally
-    char display[BUFFER_SIZE + 32];
-    snprintf(display, sizeof(display), "[You]: %s\r\n", buffer);
+    // Display own message locally with timestamp
+    char timestamp[8];
+    GetTimestamp(timestamp, sizeof(timestamp));
+    char display[BUFFER_SIZE + 48];
+    snprintf(display, sizeof(display), "[%s] [You]: %s\r\n", timestamp, buffer);
     AppendChat(display);
     
     // Clear input field
@@ -423,6 +451,7 @@ void UpdateConnectionStatus(BOOL isConnected) {
         EnableWindow(hSendButton, FALSE);
         EnableWindow(hIpInput, TRUE);
         EnableWindow(hUserInput, TRUE);
+        ClearUserList();
     }
 }
 
@@ -443,18 +472,29 @@ void HandleSocketMessage(WPARAM wParam, LPARAM lParam) {
             if (bytes > 0) {
                 buffer[bytes] = '\0';
                 
-                // Convert \n to \r\n for Windows edit control
-                char display[BUFFER_SIZE * 2];
-                int j = 0;
-                for (int i = 0; buffer[i] && j < sizeof(display) - 2; i++) {
-                    if (buffer[i] == '\n' && (i == 0 || buffer[i-1] != '\r')) {
-                        display[j++] = '\r';
+                // Process buffer line by line to handle mixed messages
+                char* line = strtok(buffer, "\n");
+                while (line != NULL) {
+                    // Remove trailing \r if present
+                    size_t len = strlen(line);
+                    if (len > 0 && line[len-1] == '\r') {
+                        line[len-1] = '\0';
                     }
-                    display[j++] = buffer[i];
+                    
+                    // Check if this line is a user list update
+                    if (strncmp(line, USERLIST_PREFIX, strlen(USERLIST_PREFIX)) == 0) {
+                        // Extract user list (after prefix)
+                        char* userlist = line + strlen(USERLIST_PREFIX);
+                        UpdateUserList(userlist);
+                    } else if (strlen(line) > 0) {
+                        // Regular message - append with newline
+                        char display[BUFFER_SIZE];
+                        snprintf(display, sizeof(display), "%s\r\n", line);
+                        AppendChat(display);
+                    }
+                    
+                    line = strtok(NULL, "\n");
                 }
-                display[j] = '\0';
-                
-                AppendChat(display);
             }
             break;
         }
@@ -465,4 +505,39 @@ void HandleSocketMessage(WPARAM wParam, LPARAM lParam) {
             UpdateConnectionStatus(FALSE);
             break;
     }
+}
+
+// Get current timestamp in HH:MM format
+void GetTimestamp(char* buffer, size_t size) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(buffer, size, "%02d:%02d", st.wHour, st.wMinute);
+}
+
+// Update the user list display
+void UpdateUserList(const char* userlist) {
+    // Clear existing list
+    SendMessage(hUserList, LB_RESETCONTENT, 0, 0);
+    
+    if (strlen(userlist) == 0) return;
+    
+    // Parse comma-separated usernames
+    char listCopy[BUFFER_SIZE];
+    strncpy(listCopy, userlist, sizeof(listCopy) - 1);
+    listCopy[sizeof(listCopy) - 1] = '\0';
+    
+    char* token = strtok(listCopy, ",");
+    while (token != NULL) {
+        // Trim whitespace
+        while (*token == ' ') token++;
+        if (strlen(token) > 0) {
+            SendMessage(hUserList, LB_ADDSTRING, 0, (LPARAM)token);
+        }
+        token = strtok(NULL, ",");
+    }
+}
+
+// Clear the user list
+void ClearUserList(void) {
+    SendMessage(hUserList, LB_RESETCONTENT, 0, 0);
 }

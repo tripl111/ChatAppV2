@@ -35,6 +35,9 @@ void init_clients(void);
 int add_client(SOCKET socket, const char* username);
 void remove_client(SOCKET socket);
 void broadcast_message(const char* message, SOCKET exclude_socket);
+void broadcast_userlist(void);
+void send_userlist(SOCKET socket);
+void get_timestamp(char* buffer, size_t size);
 DWORD WINAPI handle_client(LPVOID arg);
 void log_message(const char* format, ...);
 
@@ -198,6 +201,57 @@ void broadcast_message(const char* message, SOCKET exclude_socket) {
     LeaveCriticalSection(&clients_cs);
 }
 
+// Get current timestamp in HH:MM format
+void get_timestamp(char* buffer, size_t size) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    snprintf(buffer, size, "%02d:%02d", st.wHour, st.wMinute);
+}
+
+// Build and send user list to a specific client
+void send_userlist(SOCKET socket) {
+    char userlist[BUFFER_SIZE];
+    int offset = snprintf(userlist, sizeof(userlist), "%s", USERLIST_PREFIX);
+    
+    EnterCriticalSection(&clients_cs);
+    int first = 1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].active) {
+            if (!first) {
+                offset += snprintf(userlist + offset, sizeof(userlist) - offset, ",");
+            }
+            offset += snprintf(userlist + offset, sizeof(userlist) - offset, "%s", clients[i].username);
+            first = 0;
+        }
+    }
+    LeaveCriticalSection(&clients_cs);
+    
+    strcat(userlist, "\n");
+    send(socket, userlist, (int)strlen(userlist), 0);
+}
+
+// Broadcast user list to all connected clients
+void broadcast_userlist(void) {
+    char userlist[BUFFER_SIZE];
+    int offset = snprintf(userlist, sizeof(userlist), "%s", USERLIST_PREFIX);
+    
+    EnterCriticalSection(&clients_cs);
+    int first = 1;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (clients[i].active) {
+            if (!first) {
+                offset += snprintf(userlist + offset, sizeof(userlist) - offset, ",");
+            }
+            offset += snprintf(userlist + offset, sizeof(userlist) - offset, "%s", clients[i].username);
+            first = 0;
+        }
+    }
+    LeaveCriticalSection(&clients_cs);
+    
+    strcat(userlist, "\n");
+    broadcast_message(userlist, INVALID_SOCKET);
+}
+
 // Get username by socket
 const char* get_username(SOCKET socket) {
     static char unknown[] = "Unknown";
@@ -217,7 +271,8 @@ const char* get_username(SOCKET socket) {
 DWORD WINAPI handle_client(LPVOID arg) {
     SOCKET client_socket = (SOCKET)arg;
     char buffer[BUFFER_SIZE];
-    char message[BUFFER_SIZE + USERNAME_LEN + 10];
+    char message[BUFFER_SIZE + USERNAME_LEN + 32];
+    char timestamp[8];
     int bytes_received;
     char username[USERNAME_LEN] = "Anonymous";
     
@@ -245,13 +300,18 @@ DWORD WINAPI handle_client(LPVOID arg) {
     
     log_message("[JOIN] %s has joined the chat", username);
     
-    // Broadcast join message
-    snprintf(message, sizeof(message), "[Server]: %s has joined the chat\n", username);
+    // Broadcast join message with timestamp
+    get_timestamp(timestamp, sizeof(timestamp));
+    snprintf(message, sizeof(message), "[%s] [Server]: %s has joined the chat\n", timestamp, username);
     broadcast_message(message, INVALID_SOCKET);
     
+    // Broadcast updated user list to all clients
+    broadcast_userlist();
+    
     // Send welcome message to the client
-    const char* welcome = "[Server]: Welcome to the chat!\n";
-    send(client_socket, welcome, (int)strlen(welcome), 0);
+    get_timestamp(timestamp, sizeof(timestamp));
+    snprintf(message, sizeof(message), "[%s] [Server]: Welcome to the chat!\n", timestamp);
+    send(client_socket, message, (int)strlen(message), 0);
     
     // Receive messages loop
     while ((bytes_received = recv(client_socket, buffer, BUFFER_SIZE - 1, 0)) > 0) {
@@ -271,19 +331,26 @@ DWORD WINAPI handle_client(LPVOID arg) {
             break;
         }
         
-        // Format and broadcast message (exclude sender - they already see it locally)
+        // Format and broadcast message with timestamp (exclude sender - they already see it locally)
+        get_timestamp(timestamp, sizeof(timestamp));
         log_message("[MSG] %s: %s", username, buffer);
-        snprintf(message, sizeof(message), "[%s]: %s\n", username, buffer);
+        snprintf(message, sizeof(message), "[%s] [%s]: %s\n", timestamp, username, buffer);
         broadcast_message(message, client_socket);
     }
     
     // Client disconnected
     log_message("[LEAVE] %s has left the chat", username);
     
-    // Broadcast leave message
-    snprintf(message, sizeof(message), "[Server]: %s has left the chat\n", username);
+    // Remove client first, then broadcast
     remove_client(client_socket);
+    
+    // Broadcast leave message with timestamp
+    get_timestamp(timestamp, sizeof(timestamp));
+    snprintf(message, sizeof(message), "[%s] [Server]: %s has left the chat\n", timestamp, username);
     broadcast_message(message, INVALID_SOCKET);
+    
+    // Broadcast updated user list
+    broadcast_userlist();
     
     closesocket(client_socket);
     return 0;
